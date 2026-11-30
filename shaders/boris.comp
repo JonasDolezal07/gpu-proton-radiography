@@ -32,12 +32,44 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 const float C_M_S    = 299792458.0;             // speed of light [m/s]
 const float INV_C_SQ = 1.0 / (C_M_S * C_M_S);  // 1/c² [s²/m²]
 
-// Particle state
+// Particle state. Layout MUST match Rust `loaders::particles::Particle` (48 B,
+// std430). The trailing pad fills the struct out to its natural std430 size:
+// std430 rounds struct size up to the largest member alignment, and vec3 has
+// alignment 16 B — so the struct size is 48 B even though useful fields end
+// at offset 36.
 struct Particle {
     vec3 position;
-    uint step_count; // cumulative steps taken so far
-    vec3 velocity;   // u = γv (specific relativistic momentum) [m/s]
-    uint is_active;  // 1 = active, 0 = hit detector or left domain
+    uint step_count;   // cumulative steps taken so far
+    vec3 velocity;     // u = γv (specific relativistic momentum) [m/s]
+    uint is_active;    // 1 = active, 0 = terminated (hit / exit / absorbed)
+    uint original_id;  // pre-sort input index — stable per-proton id across Morton sort
+    uint _pad0;        // std430 struct-stride padding (matches Rust)
+    uint _pad1;
+    uint _pad2;
+};
+
+// Per-proton status (shared Rust ↔ GLSL, u32):
+//   0 ACTIVE            internal only; should not appear in final output
+//   1 HIT_DETECTOR      crossed detector plane inside extent
+//   2 MISSED_DETECTOR   crossed detector plane outside extent
+//   3 EXITED_SIDEWAYS   is_outside_domain, dot(vel, det_normal) >= 0
+//   4 REFLECTED         is_outside_domain, dot(vel, det_normal) <  0
+//   5 MAX_STEPS         step budget exhausted
+//   6 STOPPED_BY_OPAQUE killed by opaque density absorber
+const uint STATUS_ACTIVE           = 0u;
+const uint STATUS_HIT_DETECTOR     = 1u;
+const uint STATUS_MISSED_DETECTOR  = 2u;
+const uint STATUS_EXITED_SIDEWAYS  = 3u;
+const uint STATUS_REFLECTED        = 4u;
+const uint STATUS_MAX_STEPS        = 5u;
+const uint STATUS_STOPPED_BY_OPAQUE = 6u;
+
+// Tracked-output record (shader ↔ Rust TrackedOutput, 32 B std430).
+struct TrackedOutput {
+    vec3 position;   // final world position [m]
+    uint status;     // STATUS_* enum
+    vec3 velocity;   // final u = γv [m/s]
+    float energy;    // (γ-1)c² [m²/s²] — Rust converts to MeV on write
 };
 
 // Detector hit record
@@ -56,7 +88,7 @@ layout(push_constant) uniform SimParams {
     uint max_steps;          // Hard per-particle step budget (exits when exhausted)
     uint density_mode;       // 0 = CSDA energy loss, 1 = opaque absorber
     float opaque_threshold;  // density [g/cm³] above which opaque mode kills particle
-    uint _pad_c;             // pad to reach 32-byte boundary before field_min
+    uint tracked_mode;       // 0 = default, 1 = also write per-proton TrackedOutput
     vec4 field_min;          // Field bounds min (xyz)
     vec4 field_max;          // Field bounds max (xyz)
     vec4 detector_pos;       // Point on detector plane
@@ -73,6 +105,7 @@ layout(push_constant) uniform SimParams {
 //   binding 4 — E-field texture       (COMBINED_IMAGE_SAMPLER, sampler3D, R32G32B32A32_SFLOAT)
 //   binding 5 — density texture       (COMBINED_IMAGE_SAMPLER, sampler3D, R32_SFLOAT) [g/cm³]
 //   binding 6 — stopping power buffer (STORAGE_BUFFER, std430) mass stopping power table
+//   binding 7 — tracked-output buffer (STORAGE_BUFFER, std430) per-proton status (tracked mode)
 
 layout(std430, binding = 0) buffer ParticleBuffer {
     Particle particles[];
@@ -100,6 +133,26 @@ layout(std430, binding = 2) buffer DetectorBuffer {
 };
 
 layout(binding = 3, r32ui) uniform uimage2D detector_image;
+
+// Tracked-output SSBO (always bound; written only when params.tracked_mode == 1).
+// Indexed by Particle.original_id (not gl_GlobalInvocationID.x) so entries are
+// dense and ordered by input index regardless of Morton reordering.
+layout(std430, binding = 7) buffer TrackedOutputBuffer {
+    TrackedOutput tracked[];
+};
+
+// Write one per-proton tracked record at `original_id`. No atomics: each proton
+// writes at its own slot, and every termination branch is reached at most once.
+void write_tracked(uint original_id, uint status, vec3 pos, vec3 vel) {
+    if (params.tracked_mode != 1u) return;
+    if (original_id >= tracked.length()) return;  // safety guard
+    tracked[original_id].position = pos;
+    tracked[original_id].status   = status;
+    tracked[original_id].velocity = vel;
+    // energy stored as (γ-1)c² [m²/s²] to keep shader cheap; Rust → MeV on write.
+    float gamma = sqrt(1.0 + dot(vel, vel) * INV_C_SQ);
+    tracked[original_id].energy = (gamma - 1.0) * C_M_S * C_M_S;
+}
 
 // Return zero field outside the declared domain. Inside, sample with trilinear
 // interpolation. The texture sampler uses CLAMP_TO_EDGE, but we never reach the
@@ -194,8 +247,18 @@ void write_to_detector_texture(vec2 local_pos) {
     imageAtomicAdd(detector_image, pixel, 1u);
 }
 
-// Record hit to buffer
-void record_hit(uint idx, vec3 hit_pos, vec3 vel) {
+// Record hit to buffer. Returns 1 if the hit landed inside the detector extent,
+// 0 otherwise; caller uses this to label the tracked-mode status
+// (HIT_DETECTOR vs MISSED_DETECTOR). The underlying hits buffer / detector
+// image writes remain unchanged so default (non-tracked) output is
+// byte-identical to main.
+//
+// hits[].particle_id semantics are gated on tracked_mode:
+//   default mode  → gl_GlobalInvocationID.x (post-Morton-sort index, preserves
+//                   byte-identity with main for existing consumers of hits.csv).
+//   tracked mode  → Particle.original_id (stable pre-sort input index, needed
+//                   for the matched-IC validation story).
+uint record_hit(uint pid, uint sort_idx, vec3 hit_pos, vec3 vel) {
     vec3 local = hit_pos - params.detector_pos.xyz;
 
     vec3 u_y, v_z, n;
@@ -210,8 +273,13 @@ void record_hit(uint idx, vec3 hit_pos, vec3 vel) {
         // vel = u = γv; KE per unit mass = (γ-1)c²  [m²/s²]
         float gamma = sqrt(1.0 + dot(vel, vel) * INV_C_SQ);
         hits[hit_idx].energy = (gamma - 1.0) * C_M_S * C_M_S;
-        hits[hit_idx].particle_id = idx;
+        hits[hit_idx].particle_id = (params.tracked_mode == 1u) ? pid : sort_idx;
     }
+
+    // Classify hit vs miss for tracked-mode labelling.
+    vec2 ext = params.detector_extent.xy;
+    bool inside = (abs(local_2d.x) <= ext.x) && (abs(local_2d.y) <= ext.y);
+    return inside ? 1u : 0u;
 }
 
 // Check if position is outside simulation domain.
@@ -254,6 +322,7 @@ void main() {
         // Hard per-particle budget: count as an exit when exhausted
         if (step_count >= params.max_steps) {
             atomicAdd(exit_count, 1u);
+            write_tracked(p.original_id, STATUS_MAX_STEPS, pos, vel);
             is_alive = false;
             break;
         }
@@ -288,6 +357,7 @@ void main() {
         if (rho > 0.0) {
             if (params.density_mode == 1u && rho >= params.opaque_threshold) {
                 atomicAdd(stopped_count, 1u);
+                write_tracked(p.original_id, STATUS_STOPPED_BY_OPAQUE, pos, vel);
                 is_alive = false;
                 break;
             } else {
@@ -304,12 +374,20 @@ void main() {
             if ((d_old < 0.0) != (d_new < 0.0)) {
                 float t_hit = abs(d_old) / (abs(d_old) + abs(d_new));
                 vec3 hit_pos = mix(pos_old, pos, t_hit);
-                record_hit(idx, hit_pos, vel);
+                uint inside = record_hit(p.original_id, idx, hit_pos, vel);
+                uint status = (inside == 1u) ? STATUS_HIT_DETECTOR : STATUS_MISSED_DETECTOR;
+                write_tracked(p.original_id, status, hit_pos, vel);
                 pos = hit_pos;
                 is_alive = false;
             }
             else if (is_outside_domain(pos)) {
                 atomicAdd(exit_count, 1u);
+                // Disambiguate: proton still heading toward detector plane (reflected back)
+                // vs. truly leaving sideways. dot(vel, det_normal) >= 0 means it has
+                // forward component along the detector axis → sideways exit.
+                float v_dot_n = dot(vel, params.detector_normal.xyz);
+                uint status = (v_dot_n >= 0.0) ? STATUS_EXITED_SIDEWAYS : STATUS_REFLECTED;
+                write_tracked(p.original_id, status, pos, vel);
                 is_alive = false;
             }
         }

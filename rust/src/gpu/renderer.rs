@@ -27,6 +27,23 @@ pub struct DetectorHit {
     pub particle_id: u32,
 }
 
+/// Per-proton tracked-output record. Must match the `TrackedOutput` struct in
+/// `shaders/boris.comp` byte-for-byte (std430, 32 B).
+///
+/// Produced only when `SimParams.tracked_mode == 1`. The buffer is indexed by
+/// `Particle.original_id` (= pre-sort input index): one slot per input proton.
+///
+/// `energy` is stored as `(γ−1)c²` in m²/s² (same convention as
+/// `DetectorHit.energy`) — Rust converts to MeV when writing `tracked.bin`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct TrackedOutput {
+    pub position: [f32; 3],
+    pub status:   u32,
+    pub velocity: [f32; 3],
+    pub energy:   f32,
+}
+
 /// Detector geometry needed by `apply_detector_response`.
 ///
 /// Axis convention (matches GPU texture / buffer layout):
@@ -368,6 +385,9 @@ pub struct Renderer {
     density_texture: Option<FieldTexture>,   // R32_SFLOAT scalar density grid
     stopping_buffer: Option<GpuBuffer>,      // Bethe-Bloch table (binding 6)
     detector_buffer: Option<GpuBuffer>,
+    /// Tracked-output buffer for per-proton status records (binding 7).
+    /// Allocated lazily only when `sim_params.tracked_mode == 1`.
+    tracked_buffer:  Option<GpuBuffer>,
 
     // Simulation state
     pub sim_params: SimParams,
@@ -467,7 +487,7 @@ impl Renderer {
             max_steps: 25_000,
             density_mode: 0,
             opaque_threshold: 0.0,
-            _pad_c: 0,
+            tracked_mode: 0,
             field_min: [0.0; 4],
             field_max: [1.0, 1.0, 1.0, 0.0],
             detector_pos:    [0.0, 0.0, 1.0, 0.0],
@@ -513,6 +533,7 @@ impl Renderer {
             density_texture: None,
             stopping_buffer: None,
             detector_buffer: None,
+            tracked_buffer: None,
             sim_params,
             particle_count: 0,
             is_running: false,
@@ -570,7 +591,7 @@ impl Renderer {
             max_steps: 25_000,
             density_mode: 0,
             opaque_threshold: 0.0,
-            _pad_c: 0,
+            tracked_mode: 0,
             field_min: [0.0; 4],
             field_max: [1.0, 1.0, 1.0, 0.0],
             detector_pos:    [0.0, 0.0, 1.0, 0.0],
@@ -612,6 +633,7 @@ impl Renderer {
             density_texture: None,
             stopping_buffer: None,
             detector_buffer: None,
+            tracked_buffer: None,
             sim_params,
             particle_count: 0,
             is_running: false,
@@ -1120,8 +1142,48 @@ impl Renderer {
         // Reset total hits
         self.total_hits = 0;
 
+        // Tracked-mode output buffer: allocate one TrackedOutput slot per
+        // input particle. In non-tracked runs we skip this (binding 7 falls
+        // back to the detector buffer as a harmless placeholder, and the
+        // shader gates writes on SimParams.tracked_mode).
+        if let Some(old) = self.tracked_buffer.take() {
+            let mut old = old;
+            old.cleanup(device, &self.allocator);
+        }
+        if self.sim_params.tracked_mode == 1 {
+            let tracked_bytes = (particles.count as usize
+                * std::mem::size_of::<TrackedOutput>()) as vk::DeviceSize;
+            let tracked_buffer = GpuBuffer::new(
+                device,
+                &self.allocator,
+                tracked_bytes.max(16), // guard against zero-size
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+                MemoryLocation::CpuToGpu,
+                "tracked_output",
+            )?;
+            // Zero-initialise so any unvisited slot reports STATUS_ACTIVE (0).
+            let zeros = vec![0u8; tracked_bytes as usize];
+            tracked_buffer.write(&zeros)?;
+            self.tracked_buffer = Some(tracked_buffer);
+            log::info!("Allocated tracked-output buffer: {} slots × {} B",
+                       particles.count, std::mem::size_of::<TrackedOutput>());
+        }
+
         log::info!("Uploaded {} particles", particles.count);
         Ok(())
+    }
+
+    /// Enable/disable tracked-particles mode.  Call before `upload_particles`.
+    /// When enabled, `upload_particles` allocates a tracked-output buffer sized
+    /// to the particle count, and the compute shader records one
+    /// `TrackedOutput` per proton at termination.
+    pub fn set_tracked_mode(&mut self, enabled: bool) {
+        self.sim_params.tracked_mode = if enabled { 1 } else { 0 };
+    }
+
+    /// `true` iff tracked-output buffer has been allocated for this run.
+    pub fn has_tracked_output(&self) -> bool {
+        self.tracked_buffer.is_some() && self.sim_params.tracked_mode == 1
     }
 
     pub fn update_descriptors(&mut self) -> Result<()> {
@@ -1132,6 +1194,15 @@ impl Renderer {
         let density = self.density_texture.as_ref().context("No density texture")?;
         let stopping = self.stopping_buffer.as_ref().context("No stopping power buffer")?;
         let detector = self.detector_buffer.as_ref().context("No detector buffer")?;
+
+        // Binding 7 (tracked output): in tracked mode, bind the real tracked
+        // buffer; otherwise fall back to the detector buffer. The shader gates
+        // writes on `SimParams.tracked_mode` so the placeholder is never
+        // touched in non-tracked runs.
+        let (tracked_buf, tracked_sz) = match &self.tracked_buffer {
+            Some(b) => (b.buffer, b.size),
+            None    => (detector.buffer, detector.size),
+        };
 
         pipeline.update_descriptors(
             self.ctx.device(),
@@ -1148,6 +1219,8 @@ impl Renderer {
             density.sampler,
             stopping.buffer,
             stopping.size,
+            tracked_buf,
+            tracked_sz,
         );
 
         Ok(())
@@ -1919,6 +1992,77 @@ impl Renderer {
         )
     }
 
+    /// Read back the tracked-output SSBO (binding 7). One record per input
+    /// particle, dense, ordered by `original_id`. Returns `Ok(None)` when the
+    /// run was not in tracked mode (no buffer allocated).
+    pub fn read_tracked_output(&self) -> Result<Option<Vec<TrackedOutput>>> {
+        let buf = match &self.tracked_buffer {
+            Some(b) => b,
+            None    => return Ok(None),
+        };
+        let n = self.sim_params.n_particles as usize;
+        if n == 0 { return Ok(Some(Vec::new())); }
+
+        let mut out = vec![
+            TrackedOutput { position: [0.0; 3], status: 0, velocity: [0.0; 3], energy: 0.0 };
+            n
+        ];
+        let allocation = buf.allocation.as_ref().context("Tracked buffer not allocated")?;
+        let ptr = allocation.mapped_ptr().context("Tracked buffer not mapped")?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                ptr.as_ptr() as *const TrackedOutput,
+                out.as_mut_ptr(),
+                n,
+            );
+        }
+        Ok(Some(out))
+    }
+
+    /// Write `tracked.bin` into `path`.
+    ///
+    /// Binary format (little-endian):
+    ///   Header (24 bytes):
+    ///     magic:        [u8; 8] = b"PRADTRCK"
+    ///     version:      u32     = 1
+    ///     n_particles:  u32
+    ///     reserved:     [u8; 8] = zeros
+    ///   Records (32 bytes each, in original_id order, no gaps):
+    ///     position_m:   [f32; 3]
+    ///     status:       u32
+    ///     velocity:     [f32; 3]
+    ///     energy_MeV:   f32    (converted from (γ−1)c² using proton mass)
+    pub fn write_tracked_bin(&self, path: &std::path::Path) -> Result<()> {
+        const PROTON_MASS_KG: f64 = 1.672_621_923_69e-27;
+        const MEV_J: f64          = 1.602_176_634e-13;
+
+        let tracked = self.read_tracked_output()?
+            .context("write_tracked_bin called but tracked buffer not allocated")?;
+        let n = tracked.len() as u32;
+
+        let mut buf = Vec::with_capacity(24 + tracked.len() * 32);
+        buf.extend_from_slice(b"PRADTRCK");
+        buf.extend_from_slice(&1u32.to_le_bytes());  // version
+        buf.extend_from_slice(&n.to_le_bytes());
+        buf.extend_from_slice(&[0u8; 8]);             // reserved
+
+        for rec in &tracked {
+            buf.extend_from_slice(&rec.position[0].to_le_bytes());
+            buf.extend_from_slice(&rec.position[1].to_le_bytes());
+            buf.extend_from_slice(&rec.position[2].to_le_bytes());
+            buf.extend_from_slice(&rec.status.to_le_bytes());
+            buf.extend_from_slice(&rec.velocity[0].to_le_bytes());
+            buf.extend_from_slice(&rec.velocity[1].to_le_bytes());
+            buf.extend_from_slice(&rec.velocity[2].to_le_bytes());
+            // energy stored as (γ−1)c² [m²/s²]; convert to MeV using proton mass.
+            let e_mev = (rec.energy as f64 * PROTON_MASS_KG / MEV_J) as f32;
+            buf.extend_from_slice(&e_mev.to_le_bytes());
+        }
+
+        std::fs::write(path, &buf).context("Failed to write tracked.bin")?;
+        Ok(())
+    }
+
     pub fn read_detector_hits(&self) -> Result<Vec<DetectorHit>> {
         let detector = self.detector_buffer.as_ref().context("No detector buffer")?;
 
@@ -2439,6 +2583,9 @@ impl Renderer {
             tex.cleanup(device, &self.allocator);
         }
         if let Some(mut buf) = self.detector_buffer.take() {
+            buf.cleanup(device, &self.allocator);
+        }
+        if let Some(mut buf) = self.tracked_buffer.take() {
             buf.cleanup(device, &self.allocator);
         }
         if let Some(mut pipe) = self.compute_pipeline.take() {

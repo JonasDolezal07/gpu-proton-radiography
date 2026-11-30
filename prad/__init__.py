@@ -20,14 +20,32 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
-from typing import Optional, Tuple, Union
+from typing import Mapping, Optional, Tuple, Union
 
 from ._field import GridField
 from ._result import RunResult
+from ._particles import (
+    STATUS_ACTIVE,
+    STATUS_HIT_DETECTOR,
+    STATUS_MISSED_DETECTOR,
+    STATUS_EXITED_SIDEWAYS,
+    STATUS_REFLECTED,
+    STATUS_MAX_STEPS,
+    STATUS_STOPPED_BY_OPAQUE,
+    read_tracked_bin,
+    write_particles_bin,
+    round_to_f32,
+)
 
 Field = GridField  # convenient alias
 
-__all__ = ["run", "Field", "GridField", "RunResult"]
+__all__ = [
+    "run", "Field", "GridField", "RunResult",
+    "read_tracked_bin", "write_particles_bin", "round_to_f32",
+    "STATUS_ACTIVE", "STATUS_HIT_DETECTOR", "STATUS_MISSED_DETECTOR",
+    "STATUS_EXITED_SIDEWAYS", "STATUS_REFLECTED", "STATUS_MAX_STEPS",
+    "STATUS_STOPPED_BY_OPAQUE",
+]
 __version__ = "0.3.1"
 
 
@@ -55,6 +73,7 @@ def run(
     overwrite: bool = True,
     binary: Optional[str] = None,
     timeout: int = 600,
+    particles: Optional[Mapping] = None,
 ) -> RunResult:
     """
     Run a proton radiography simulation and return parsed results.
@@ -107,6 +126,13 @@ def run(
         Explicit path to the proton_tracer binary (optional).
     timeout
         Subprocess timeout in seconds. Default 600.
+    particles
+        Optional mapping with keys ``position_m`` (N, 3), ``direction`` (N, 3),
+        ``energy_MeV`` (N,) — numpy arrays. When provided, the binary runs in
+        tracked-particles mode: the given initial conditions replace the
+        ``[source]`` sampling (``n_particles`` is ignored), and per-proton
+        status is written to ``<run_dir>/tracked.bin``. Read it back via
+        ``result.tracked_particles`` or :func:`prad.read_tracked_bin`.
 
     Returns
     -------
@@ -129,6 +155,16 @@ def run(
         else:
             field_path_str = str(Path(field).resolve())
 
+        # ── tracked-particles ICs (optional) ─────────────────────────────────
+        particles_path_str: Optional[str] = None
+        if particles is not None:
+            pos = particles["position_m"]
+            dir_ = particles["direction"]
+            e = particles["energy_MeV"]
+            pb_path = tmp / "particles.bin"
+            write_particles_bin(pb_path, pos, dir_, e)
+            particles_path_str = str(pb_path)
+
         # ── write deck ───────────────────────────────────────────────────────
         deck_toml = build_deck(
             field_path_str,
@@ -149,6 +185,7 @@ def run(
             energy_spread_percent=energy_spread_percent,
             temperature_MeV=temperature_MeV,
             cutoff_MeV=cutoff_MeV,
+            particles_path=particles_path_str,
         )
         deck_path = tmp / "deck.toml"
         deck_path.write_text(deck_toml)

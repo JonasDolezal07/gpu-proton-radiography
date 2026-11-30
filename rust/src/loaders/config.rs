@@ -322,6 +322,11 @@ pub struct SimConfig {
     pub detector_response: DetectorResponseConfig,
     /// Optional density grid + material for Bethe-Bloch stopping.
     pub density: Option<SimDensityConfig>,
+    /// Optional path to a `particles.bin` initial-condition file. When set, the
+    /// `[source]` block is ignored for IC sampling and particles are loaded
+    /// verbatim via `ParticleData::load_from_file`, and the GPU is run in
+    /// tracked-particles mode (per-proton status output to `tracked.bin`).
+    pub particles_file: Option<String>,
 }
 
 /// Density / stopping power config (maps to `[density]` TOML block).
@@ -727,6 +732,7 @@ impl TryFrom<RawConfig> for SimConfig {
             max_steps: raw.max_steps,
             detector_response: raw.detector_response,
             density: None, // legacy JSON configs don't support density
+            particles_file: None, // legacy JSON configs don't support tracked mode
         })
     }
 }
@@ -749,6 +755,20 @@ pub struct DeckConfig {
     #[serde(default)]
     pub detector_response: DetectorResponseConfig,
     pub density: Option<DeckDensityBlock>,
+    /// Optional `[particles]` block that overrides `[source]` IC sampling.
+    pub particles: Option<DeckParticlesBlock>,
+}
+
+/// Optional `[particles]` block in a TOML deck.
+///
+/// When present, the initial conditions are read from the referenced binary
+/// `particles.bin` file instead of sampled from `[source]`. The `[source]`
+/// block is still parsed (so the deck schema stays uniform) but its
+/// `n_particles` / geometry / energy fields are ignored. Enables
+/// tracked-particles mode (per-proton status export to `tracked.bin`).
+#[derive(Debug, Deserialize)]
+pub struct DeckParticlesBlock {
+    pub path: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -984,6 +1004,8 @@ impl TryFrom<DeckConfig> for SimConfig {
             opaque_threshold_g_cm3: d.opaque_threshold_g_cm3,
         });
 
+        let particles_file = deck.particles.map(|p| p.path);
+
         Ok(SimConfig {
             b_fields,
             source,
@@ -993,6 +1015,7 @@ impl TryFrom<DeckConfig> for SimConfig {
             max_steps,
             detector_response: deck.detector_response,
             density,
+            particles_file,
         })
     }
 }

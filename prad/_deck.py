@@ -32,6 +32,7 @@ def build_deck(
     energy_spread_percent: float = 0.0,
     temperature_MeV: Optional[float] = None,
     cutoff_MeV: Optional[float] = None,
+    particles_path: Optional[str] = None,
 ) -> str:
     """Return a TOML deck string ready to write to disk."""
 
@@ -88,4 +89,15 @@ write_processed_counts = {"true" if write_processed_counts else "false"}
 write_png = true
 write_metadata = true
 """
+
+    # Tracked-particles mode: emit a [particles] block that overrides
+    # [source] IC sampling.  The [source] block above is still parsed (keeps
+    # the deck schema uniform) but its n_particles / geometry / energy fields
+    # are ignored by the Rust side.
+    if particles_path is not None:
+        deck += f"""
+[particles]
+path = "{particles_path}"
+"""
+
     return deck

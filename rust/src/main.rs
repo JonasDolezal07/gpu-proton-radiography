@@ -434,14 +434,37 @@ impl App {
         // Experiment summary + dt recommendation
         log_experiment_summary(&config, &field);
 
-        // Generate particles
-        log::info!("  Generating {} particles...", config.source.n_particles);
-        let particles = ParticleData::generate(&config.source)?;
-        log::info!("  Generated {} particles", particles.count);
+        // Generate or load particles.
+        // Tracked-mode: when the deck has a [particles] block, load ICs from
+        // the referenced `particles.bin` instead of sampling from [source].
+        // The GPU is then run in tracked-particles mode (per-proton status
+        // output to `tracked.bin`).
+        let tracked_mode = config.particles_file.is_some();
+        let particles = if let Some(ref path_str) = config.particles_file {
+            // Resolve relative to the deck directory, like other paths in the deck.
+            let p = std::path::Path::new(path_str);
+            let resolved = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                config_dir.join(p)
+            };
+            log::info!("  Loading tracked particles from {:?}", resolved);
+            let pd = ParticleData::load_from_file(&resolved)?;
+            log::info!("  Loaded {} tracked particles", pd.count);
+            pd
+        } else {
+            log::info!("  Generating {} particles...", config.source.n_particles);
+            let pd = ParticleData::generate(&config.source)?;
+            log::info!("  Generated {} particles", pd.count);
+            pd
+        };
 
         // Upload field and particles to GPU
         let renderer = self.renderer.as_mut().unwrap();
         renderer.upload_field(&field)?;
+        // Set tracked mode before upload_particles so the tracked-output buffer
+        // is sized to the particle count at allocation time.
+        renderer.set_tracked_mode(tracked_mode);
         renderer.upload_particles(&particles)?;
 
         renderer.set_sim_params(
@@ -1121,6 +1144,18 @@ fn finalize_run_dir_export(
             if save_hits {
                 meta.outputs.hits_bin = Some("counts/hits.bin".to_string());
             }
+
+            // Tracked-mode: write <run_dir>/tracked.bin when the renderer
+            // allocated a tracked-output buffer (i.e. the deck had a
+            // [particles] block). Covers both the batch and GUI code paths.
+            if renderer.has_tracked_output() {
+                let path = run_dir.root().join("tracked.bin");
+                match renderer.write_tracked_bin(&path) {
+                    Ok(()) => log::info!("Wrote tracked particles → {:?}", path),
+                    Err(e) => log::error!("Failed to write tracked.bin: {}", e),
+                }
+            }
+
             true
         }
         Err(e) => {

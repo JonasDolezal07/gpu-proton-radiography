@@ -55,6 +55,53 @@ class RunResult:
         return self._processed_counts
 
     @property
+    def tracked_particles(self):
+        """Per-proton tracked output, or ``None`` if the run was not in
+        tracked-particles mode.
+
+        Returns a :class:`pandas.DataFrame` with columns
+        ``id, status, pos_x, pos_y, pos_z, vel_x, vel_y, vel_z, energy_MeV``
+        when pandas is available, otherwise a dict of numpy arrays with the
+        same keys.
+
+        See :func:`prad.read_tracked_bin` for the underlying parser and the
+        ``prad.STATUS_*`` constants for the status enum.
+        """
+        path = self.run_dir / "tracked.bin"
+        if not path.is_file():
+            return None
+        from ._particles import read_tracked_bin
+        data = read_tracked_bin(path)
+        try:
+            import pandas as pd
+        except ImportError:
+            # Fall back to a flat dict of arrays (same column names).
+            pos = data["position"]; vel = data["velocity"]
+            return {
+                "id":          data["id"],
+                "status":      data["status"],
+                "pos_x":       pos[:, 0],
+                "pos_y":       pos[:, 1],
+                "pos_z":       pos[:, 2],
+                "vel_x":       vel[:, 0],
+                "vel_y":       vel[:, 1],
+                "vel_z":       vel[:, 2],
+                "energy_MeV":  data["energy_MeV"],
+            }
+        pos = data["position"]; vel = data["velocity"]
+        return pd.DataFrame({
+            "id":          data["id"],
+            "status":      data["status"],
+            "pos_x":       pos[:, 0],
+            "pos_y":       pos[:, 1],
+            "pos_z":       pos[:, 2],
+            "vel_x":       vel[:, 0],
+            "vel_y":       vel[:, 1],
+            "vel_z":       vel[:, 2],
+            "energy_MeV":  data["energy_MeV"],
+        })
+
+    @property
     def image(self):
         """PIL.Image of the radiograph PNG, or None if not written."""
         png = self.run_dir / "images" / "radiograph.png"

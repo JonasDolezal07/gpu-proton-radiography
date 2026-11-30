@@ -4,7 +4,11 @@ use ash::vk;
 use anyhow::{Result, Context};
 use std::ffi::CString;
 
-/// Simulation parameters pushed to compute shader
+/// Simulation parameters pushed to compute shader.
+///
+/// Layout must stay in sync with the `SimParams` push constant block in
+/// `shaders/boris.comp`. Total size stays well below the Vulkan 128-byte
+/// minimum guaranteed push-constant limit.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct SimParams {
@@ -15,7 +19,7 @@ pub struct SimParams {
     pub max_steps: u32,           // Hard per-particle step budget (exits when exhausted)
     pub density_mode: u32,        // 0 = CSDA energy loss, 1 = opaque absorber
     pub opaque_threshold: f32,    // density [g/cm³] above which opaque mode kills particle
-    pub _pad_c: u32,              // pad to reach 32-byte boundary before field_min vec4
+    pub tracked_mode: u32,        // 0 = default (hits buffer only), 1 = also write tracked output
 
     // Field bounds for texture sampling
     pub field_min: [f32; 4],  // xyz + pad
@@ -51,6 +55,10 @@ impl ComputePipeline {
             // binding 4: E-field texture (sampled image)
             // binding 5: density texture (sampled image, R32_SFLOAT)
             // binding 6: stopping power table (storage buffer, std430)
+            // binding 7: tracked-output buffer (storage, std430) — always bound,
+            //            but only written to when SimParams.tracked_mode == 1.
+            //            In non-tracked runs, bound to the detector buffer as a
+            //            harmless placeholder (shader won't touch it).
             let bindings = [
                 vk::DescriptorSetLayoutBinding {
                     binding: 0,
@@ -96,6 +104,13 @@ impl ComputePipeline {
                 },
                 vk::DescriptorSetLayoutBinding {
                     binding: 6,
+                    descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
+                    descriptor_count: 1,
+                    stage_flags: vk::ShaderStageFlags::COMPUTE,
+                    ..Default::default()
+                },
+                vk::DescriptorSetLayoutBinding {
+                    binding: 7,
                     descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
                     descriptor_count: 1,
                     stage_flags: vk::ShaderStageFlags::COMPUTE,
@@ -155,7 +170,7 @@ impl ComputePipeline {
             let pool_sizes = [
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_BUFFER,
-                    descriptor_count: 3,  // particle + detector + stopping power
+                    descriptor_count: 4,  // particle + detector + stopping power + tracked
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
@@ -215,6 +230,12 @@ impl ComputePipeline {
             .context("Failed to create shader module")
     }
 
+    /// Update all descriptor-set bindings.
+    ///
+    /// `tracked_buffer` / `tracked_size` describe the binding-7 SSBO. Pass the
+    /// real tracked-output buffer in tracked mode; pass `(detector_buffer,
+    /// detector_size)` as a safe placeholder in non-tracked mode (the shader
+    /// gates writes on `SimParams.tracked_mode`).
     pub fn update_descriptors(
         &self,
         device: &ash::Device,
@@ -231,6 +252,8 @@ impl ComputePipeline {
         density_sampler: vk::Sampler,
         stopping_buffer: vk::Buffer,
         stopping_size: vk::DeviceSize,
+        tracked_buffer: vk::Buffer,
+        tracked_size: vk::DeviceSize,
     ) {
         let particle_info = vk::DescriptorBufferInfo {
             buffer: particle_buffer,
@@ -272,6 +295,12 @@ impl ComputePipeline {
             buffer: stopping_buffer,
             offset: 0,
             range: stopping_size,
+        };
+
+        let tracked_info = vk::DescriptorBufferInfo {
+            buffer: tracked_buffer,
+            offset: 0,
+            range: tracked_size,
         };
 
         let writes = [
@@ -329,6 +358,14 @@ impl ComputePipeline {
                 descriptor_count: 1,
                 descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
                 p_buffer_info: &stopping_info,
+                ..Default::default()
+            },
+            vk::WriteDescriptorSet {
+                dst_set: self.descriptor_set,
+                dst_binding: 7,
+                descriptor_count: 1,
+                descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
+                p_buffer_info: &tracked_info,
                 ..Default::default()
             },
         ];

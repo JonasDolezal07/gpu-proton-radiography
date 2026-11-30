@@ -4,11 +4,29 @@ use anyhow::{Context, Result};
 use glam::Vec3;
 use rand::{Rng, SeedableRng};
 use rand_distr::Distribution;
+use std::path::Path;
 
 use super::{SimSourceConfig, SimSourceGeometry};
 use crate::units::proton_momentum_per_mass_from_mev;
 
-/// Particle state for GPU
+/// Particle state for GPU.
+///
+/// Layout is shared with `shaders/boris.comp` and must match std430 byte-for-byte.
+/// Current layout (48 bytes):
+///   offset  0: position[3]           (12 B)
+///   offset 12: step_count            ( 4 B)
+///   offset 16: velocity[3]           (12 B)
+///   offset 28: is_active             ( 4 B)
+///   offset 32: original_id           ( 4 B)  -- pre-sort input index (stable per-proton id)
+///   offset 36: _pad[3]               (12 B)  -- std430 rounds struct size to vec3 alignment (16 B)
+///
+/// The trailing pad exists because std430 rounds struct size up to the largest
+/// member alignment (vec3 → 16 B).  Without it the GLSL struct would be 48 B
+/// and the Rust struct 40 B, leading to desynced array indexing on the GPU.
+///
+/// `original_id` is always present; the shader uses it to address the tracked
+/// output SSBO when tracked mode is on, and it keeps hit-record IDs stable even
+/// after Morton reordering.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Particle {
@@ -16,6 +34,8 @@ pub struct Particle {
     pub step_count: u32,      // cumulative steps taken (used by shader for max_steps check)
     pub velocity: [f32; 3],  // u = γv (specific relativistic momentum) [m/s]
     pub is_active: u32,       // 1 = active, 0 = hit detector or exited domain
+    pub original_id: u32,     // pre-sort input index (preserved through Morton sort)
+    pub _pad: [u32; 3],       // std430 struct-stride alignment to 48 B (vec3 member → 16 B align)
 }
 
 /// Particle data on CPU
@@ -72,7 +92,7 @@ impl ParticleData {
 
                 let cos_spread = spread.cos();
 
-                for _ in 0..n {
+                for i in 0..n {
                     let spd = sample_u(&energy_spec, &mut rng, mono_u);
                     // Position: uniform disk
                     let phi = rng.gen::<f32>() * std::f32::consts::TAU;
@@ -98,6 +118,8 @@ impl ParticleData {
                         step_count: 0,
                         velocity:  vel.to_array(),
                         is_active: 1,
+                        original_id: i as u32,
+                        _pad: [0; 3],
                     });
                 }
             }
@@ -105,13 +127,15 @@ impl ParticleData {
             SimSourceGeometry::Pencil { position_m, direction } => {
                 let pos = Vec3::from(*position_m);
                 let dir = Vec3::from(*direction).normalize();
-                for _ in 0..n {
+                for i in 0..n {
                     let spd = sample_u(&energy_spec, &mut rng, mono_u);
                     particles.push(Particle {
                         position:  pos.to_array(),
                         step_count: 0,
                         velocity:  (dir * spd).to_array(),
                         is_active: 1,
+                        original_id: i as u32,
+                        _pad: [0; 3],
                     });
                 }
             }
@@ -130,7 +154,7 @@ impl ParticleData {
                 };
                 let perp2 = dir.cross(perp1);
 
-                for _ in 0..n {
+                for i in 0..n {
                     let spd = sample_u(&energy_spec, &mut rng, mono_u);
                     // Position: uniform disk in the plane perpendicular to dir.
                     let phi = rng.gen::<f32>() * std::f32::consts::TAU;
@@ -154,6 +178,8 @@ impl ParticleData {
                         step_count: 0,
                         velocity:  (v_dir * spd).to_array(),
                         is_active: 1,
+                        original_id: i as u32,
+                        _pad: [0; 3],
                     });
                 }
             }
@@ -171,7 +197,7 @@ impl ParticleData {
                 };
                 let perp2 = dir.cross(perp1);
 
-                for _ in 0..n {
+                for i in 0..n {
                     let spd = sample_u(&energy_spec, &mut rng, mono_u);
                     let az      = rng.gen::<f32>() * std::f32::consts::TAU;
                     let cos_psi = if half > 0.0 {
@@ -188,6 +214,8 @@ impl ParticleData {
                         step_count: 0,
                         velocity:  (v_dir * spd).to_array(),
                         is_active: 1,
+                        original_id: i as u32,
+                        _pad: [0; 3],
                     });
                 }
             }
@@ -217,6 +245,109 @@ impl ParticleData {
 
     pub fn size_bytes(&self) -> usize {
         self.particles.len() * std::mem::size_of::<Particle>()
+    }
+
+    /// Load particles from a `particles.bin` file (tracked-mode input).
+    ///
+    /// Binary format (little-endian):
+    ///   Header (24 bytes):
+    ///     magic:        [u8; 8] = b"PRADPART"
+    ///     version:      u32     = 1
+    ///     n_particles:  u32
+    ///     reserved:     [u8; 8] = zeros
+    ///   Records (28 bytes each, n_particles of them):
+    ///     position_m:   [f32; 3]
+    ///     direction:    [f32; 3]   (unit vector; caller-normalized)
+    ///     energy_MeV:   f32
+    ///
+    /// Each particle gets `original_id = input index`, `step_count = 0`,
+    /// `is_active = 1`. Direction × |u|(energy) → velocity (u = γv).
+    /// Particles are then Morton-sorted for cache locality, same as `generate()`.
+    pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let path = path.as_ref();
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("Failed to read particles file: {:?}", path))?;
+
+        if bytes.len() < 24 {
+            anyhow::bail!("particles file too short ({} bytes, need ≥24 for header)", bytes.len());
+        }
+
+        let magic = &bytes[0..8];
+        if magic != b"PRADPART" {
+            anyhow::bail!(
+                "particles file bad magic: expected b\"PRADPART\", got {:?}",
+                std::str::from_utf8(magic).unwrap_or("<non-utf8>")
+            );
+        }
+
+        let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        if version != 1 {
+            anyhow::bail!("particles file unsupported version: {}", version);
+        }
+
+        let n = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+        // bytes 16..24 reserved (ignored)
+
+        const REC: usize = 28; // 3*4 pos + 3*4 dir + 4 energy
+        let expected = 24 + n * REC;
+        if bytes.len() != expected {
+            anyhow::bail!(
+                "particles file size mismatch: header says n={} (expect {} bytes), got {} bytes",
+                n, expected, bytes.len()
+            );
+        }
+
+        let mut particles = Vec::with_capacity(n);
+        for i in 0..n {
+            let off = 24 + i * REC;
+            let r = |o: usize| f32::from_le_bytes([
+                bytes[off + o], bytes[off + o + 1], bytes[off + o + 2], bytes[off + o + 3],
+            ]);
+            let pos = [r(0),  r(4),  r(8)];
+            let dir = Vec3::new(r(12), r(16), r(20));
+            let dir = if dir.length_squared() > 0.0 { dir.normalize() } else { Vec3::new(1.0, 0.0, 0.0) };
+            let e_mev = r(24) as f64;
+
+            // u = γv [m/s]
+            let u_mag = proton_momentum_per_mass_from_mev(e_mev) as f32;
+            let vel = (dir * u_mag).to_array();
+
+            particles.push(Particle {
+                position: pos,
+                step_count: 0,
+                velocity: vel,
+                is_active: 1,
+                original_id: i as u32,
+                _pad: [0; 3],
+            });
+        }
+
+        if !particles.is_empty() {
+            sort_particles_by_morton(&mut particles);
+            log::info!(
+                "Sorted {} tracked particles by Morton code for cache locality",
+                particles.len()
+            );
+        }
+
+        if !particles.is_empty() {
+            log::info!("Tracked-particle sanity check:");
+            for i in [0, 1, 2, particles.len() / 2, particles.len() - 1] {
+                if i < particles.len() {
+                    let p = &particles[i];
+                    let u_mag = (p.velocity[0].powi(2)
+                        + p.velocity[1].powi(2)
+                        + p.velocity[2].powi(2)).sqrt();
+                    log::info!(
+                        "  [{}] original_id={} pos=({:.4}, {:.4}, {:.4}) |u|={:.3e} m/s",
+                        i, p.original_id,
+                        p.position[0], p.position[1], p.position[2], u_mag
+                    );
+                }
+            }
+        }
+
+        Ok(Self { count: particles.len() as u32, particles })
     }
 }
 
