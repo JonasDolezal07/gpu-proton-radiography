@@ -2552,6 +2552,21 @@ fn main() -> Result<()> {
     let argv: Vec<String> = std::env::args().collect();
     let subcommand = argv.get(1).map(|s| s.as_str());
 
+    // `version` is the only output-to-stdout subcommand. Used by Python wrappers
+    // to detect stale/mismatched bundled binaries. Must produce a single
+    // machine-parseable line and skip logger init (so there's no stderr noise).
+    if matches!(subcommand, Some("version")) {
+        let commit = option_env!("GIT_COMMIT").unwrap_or("unknown");
+        let dirty  = option_env!("GIT_DIRTY").map(|s| s == "true").unwrap_or(false);
+        println!(
+            "proton_tracer {} commit={} dirty={}",
+            env!("CARGO_PKG_VERSION"),
+            commit,
+            dirty,
+        );
+        return Ok(());
+    }
+
     // Non-GPU subcommands: init logger now and dispatch immediately.
     let is_nongpu = matches!(
         subcommand,

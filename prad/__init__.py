@@ -139,10 +139,11 @@ def run(
     RunResult
         Parsed run directory. ``raw_counts`` is always 1024×1024 (GPU native).
     """
-    from ._binary import find_binary, run_binary
+    from ._binary import find_binary, run_binary, check_binary_freshness
     from ._deck import build_deck
 
     bin_path = find_binary(binary)
+    check_binary_freshness(bin_path)
 
     with tempfile.TemporaryDirectory() as _tmp:
         tmp = Path(_tmp)
