@@ -59,6 +59,10 @@ impl ComputePipeline {
             //            but only written to when SimParams.tracked_mode == 1.
             //            In non-tracked runs, bound to the detector buffer as a
             //            harmless placeholder (shader won't touch it).
+            // binding 8: exit-plane state buffer (storage, std430) — same
+            //            placeholder story as binding 7. Records per-proton
+            //            field-grid exit position/velocity/face when
+            //            tracked_mode == 1.
             let bindings = [
                 vk::DescriptorSetLayoutBinding {
                     binding: 0,
@@ -111,6 +115,13 @@ impl ComputePipeline {
                 },
                 vk::DescriptorSetLayoutBinding {
                     binding: 7,
+                    descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
+                    descriptor_count: 1,
+                    stage_flags: vk::ShaderStageFlags::COMPUTE,
+                    ..Default::default()
+                },
+                vk::DescriptorSetLayoutBinding {
+                    binding: 8,
                     descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
                     descriptor_count: 1,
                     stage_flags: vk::ShaderStageFlags::COMPUTE,
@@ -170,7 +181,7 @@ impl ComputePipeline {
             let pool_sizes = [
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_BUFFER,
-                    descriptor_count: 4,  // particle + detector + stopping power + tracked
+                    descriptor_count: 5,  // particle + detector + stopping power + tracked + exit-plane
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
@@ -232,9 +243,10 @@ impl ComputePipeline {
 
     /// Update all descriptor-set bindings.
     ///
-    /// `tracked_buffer` / `tracked_size` describe the binding-7 SSBO. Pass the
-    /// real tracked-output buffer in tracked mode; pass `(detector_buffer,
-    /// detector_size)` as a safe placeholder in non-tracked mode (the shader
+    /// `tracked_buffer` / `tracked_size` describe the binding-7 SSBO,
+    /// `exit_plane_buffer` / `exit_plane_size` describe the binding-8 SSBO.
+    /// Pass the real buffers in tracked mode; pass `(detector_buffer,
+    /// detector_size)` as safe placeholders in non-tracked mode (the shader
     /// gates writes on `SimParams.tracked_mode`).
     pub fn update_descriptors(
         &self,
@@ -254,6 +266,8 @@ impl ComputePipeline {
         stopping_size: vk::DeviceSize,
         tracked_buffer: vk::Buffer,
         tracked_size: vk::DeviceSize,
+        exit_plane_buffer: vk::Buffer,
+        exit_plane_size: vk::DeviceSize,
     ) {
         let particle_info = vk::DescriptorBufferInfo {
             buffer: particle_buffer,
@@ -301,6 +315,12 @@ impl ComputePipeline {
             buffer: tracked_buffer,
             offset: 0,
             range: tracked_size,
+        };
+
+        let exit_plane_info = vk::DescriptorBufferInfo {
+            buffer: exit_plane_buffer,
+            offset: 0,
+            range: exit_plane_size,
         };
 
         let writes = [
@@ -366,6 +386,14 @@ impl ComputePipeline {
                 descriptor_count: 1,
                 descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
                 p_buffer_info: &tracked_info,
+                ..Default::default()
+            },
+            vk::WriteDescriptorSet {
+                dst_set: self.descriptor_set,
+                dst_binding: 8,
+                descriptor_count: 1,
+                descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
+                p_buffer_info: &exit_plane_info,
                 ..Default::default()
             },
         ];

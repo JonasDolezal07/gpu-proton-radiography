@@ -102,6 +102,42 @@ class RunResult:
         })
 
     @property
+    def exit_plane_state(self):
+        """Per-proton field-grid exit state, or ``None`` if the run was not in
+        tracked-particles mode.
+
+        Returns a :class:`pandas.DataFrame` with columns
+        ``id, face, pos_x, pos_y, pos_z, vel_x, vel_y, vel_z, step_count``
+        when pandas is available, otherwise a dict of numpy arrays with the
+        same keys.
+
+        ``face`` is a ``prad.FACE_*`` enum value — ``FACE_NONE`` means the
+        proton never left the field grid (never entered, or terminated inside).
+        """
+        path = self.run_dir / "exit_plane.bin"
+        if not path.is_file():
+            return None
+        from ._particles import read_exit_plane_bin
+        data = read_exit_plane_bin(path)
+        pos = data["position"]; vel = data["velocity"]
+        cols = {
+            "id":         data["id"],
+            "face":       data["face"],
+            "pos_x":      pos[:, 0],
+            "pos_y":      pos[:, 1],
+            "pos_z":      pos[:, 2],
+            "vel_x":      vel[:, 0],
+            "vel_y":      vel[:, 1],
+            "vel_z":      vel[:, 2],
+            "step_count": data["step_count"],
+        }
+        try:
+            import pandas as pd
+        except ImportError:
+            return cols
+        return pd.DataFrame(cols)
+
+    @property
     def image(self):
         """PIL.Image of the radiograph PNG, or None if not written."""
         png = self.run_dir / "images" / "radiograph.png"

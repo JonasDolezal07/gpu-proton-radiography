@@ -72,6 +72,41 @@ struct TrackedOutput {
     float energy;    // (γ-1)c² [m²/s²] — Rust converts to MeV on write
 };
 
+// Face enum for ExitState (shared Rust ↔ GLSL ↔ Python):
+//   0 NONE     never entered the field grid (or no exit recorded)
+//   1 X_MINUS  left through the x_min face (pos.x crossed field_min.x going negative)
+//   2 X_PLUS   left through the x_max face
+//   3 Y_MINUS
+//   4 Y_PLUS
+//   5 Z_MINUS
+//   6 Z_PLUS
+const uint FACE_NONE    = 0u;
+const uint FACE_X_MINUS = 1u;
+const uint FACE_X_PLUS  = 2u;
+const uint FACE_Y_MINUS = 3u;
+const uint FACE_Y_PLUS  = 4u;
+const uint FACE_Z_MINUS = 5u;
+const uint FACE_Z_PLUS  = 6u;
+
+// Field-grid exit-plane record (shader ↔ Rust ExitState, 32 B std430).
+// Written when a proton transitions OUT of the field grid (all(pos ∈
+// [field_min, field_max]) → !all(...)). Indexed by Particle.original_id
+// (same policy as TrackedOutput) — no atomics, each proton owns its slot.
+//
+// Re-entry policy: last-write-wins. If a proton leaves, re-enters, then
+// leaves again, we unconditionally overwrite the slot; the final record
+// corresponds to the last out-transition. This is cheaper than branching
+// to preserve the first exit and simpler to reason about.
+//
+// The record is written even if the proton goes on to hit the detector;
+// the tracked status field in TrackedOutput is separate.
+struct ExitState {
+    vec3 position;    // interpolated world position at the exit crossing [m]
+    uint face;        // FACE_* enum
+    vec3 velocity;    // u = γv at the crossing [m/s]
+    uint step_count;  // step index at which the crossing occurred
+};
+
 // Detector hit record
 struct DetectorHit {
     vec2 position;  // Position on detector plane
@@ -106,6 +141,7 @@ layout(push_constant) uniform SimParams {
 //   binding 5 — density texture       (COMBINED_IMAGE_SAMPLER, sampler3D, R32_SFLOAT) [g/cm³]
 //   binding 6 — stopping power buffer (STORAGE_BUFFER, std430) mass stopping power table
 //   binding 7 — tracked-output buffer (STORAGE_BUFFER, std430) per-proton status (tracked mode)
+//   binding 8 — exit-plane buffer     (STORAGE_BUFFER, std430) per-proton field-grid exit (tracked mode)
 
 layout(std430, binding = 0) buffer ParticleBuffer {
     Particle particles[];
@@ -152,6 +188,63 @@ void write_tracked(uint original_id, uint status, vec3 pos, vec3 vel) {
     // energy stored as (γ-1)c² [m²/s²] to keep shader cheap; Rust → MeV on write.
     float gamma = sqrt(1.0 + dot(vel, vel) * INV_C_SQ);
     tracked[original_id].energy = (gamma - 1.0) * C_M_S * C_M_S;
+}
+
+// Exit-plane SSBO (binding 8). Written only when params.tracked_mode == 1.
+// Indexed by Particle.original_id, parallel to the tracked-output buffer.
+layout(std430, binding = 8) buffer ExitPlaneBuffer {
+    ExitState exit_states[];
+};
+
+// True iff `pos` is inside the field grid box [field_min, field_max] on all axes.
+bool is_in_field(vec3 pos) {
+    return all(greaterThanEqual(pos, params.field_min.xyz))
+        && all(lessThanEqual(pos, params.field_max.xyz));
+}
+
+// Record a field-grid out-transition at `original_id`. `pos_old` was inside,
+// `pos` is outside; interpolate to find the first face the segment crosses.
+// Caller guarantees in_prev && !in_now. Last-write-wins on re-exits.
+void write_exit(uint original_id, vec3 pos_old, vec3 pos, vec3 vel, uint step_count) {
+    if (params.tracked_mode != 1u) return;
+    if (original_id >= exit_states.length()) return;
+
+    // Find the smallest step-fraction t ∈ (0, 1] at which a face is crossed.
+    // Consider only faces where the segment transitions from inside to outside
+    // along that axis. Use a large sentinel for "no transition on this axis".
+    const float INF = 1e30;
+    vec3 fmin = params.field_min.xyz;
+    vec3 fmax = params.field_max.xyz;
+
+    vec3 t_minus = vec3(INF); // t to cross x_min / y_min / z_min face
+    vec3 t_plus  = vec3(INF); // t to cross x_max / y_max / z_max face
+    for (int i = 0; i < 3; i++) {
+        float d = pos[i] - pos_old[i];
+        if (pos_old[i] >= fmin[i] && pos[i] < fmin[i] && d != 0.0) {
+            t_minus[i] = (fmin[i] - pos_old[i]) / d;
+        }
+        if (pos_old[i] <= fmax[i] && pos[i] > fmax[i] && d != 0.0) {
+            t_plus[i]  = (fmax[i] - pos_old[i]) / d;
+        }
+    }
+
+    // Winner: axis+side with smallest positive t.
+    float t_min = INF;
+    uint  face  = FACE_NONE;
+    if (t_minus.x < t_min) { t_min = t_minus.x; face = FACE_X_MINUS; }
+    if (t_plus.x  < t_min) { t_min = t_plus.x;  face = FACE_X_PLUS;  }
+    if (t_minus.y < t_min) { t_min = t_minus.y; face = FACE_Y_MINUS; }
+    if (t_plus.y  < t_min) { t_min = t_plus.y;  face = FACE_Y_PLUS;  }
+    if (t_minus.z < t_min) { t_min = t_minus.z; face = FACE_Z_MINUS; }
+    if (t_plus.z  < t_min) { t_min = t_plus.z;  face = FACE_Z_PLUS;  }
+    if (face == FACE_NONE) return; // defensive; shouldn't happen if in_prev && !in_now
+
+    vec3 crossing = mix(pos_old, pos, clamp(t_min, 0.0, 1.0));
+
+    exit_states[original_id].position   = crossing;
+    exit_states[original_id].face       = face;
+    exit_states[original_id].velocity   = vel;
+    exit_states[original_id].step_count = step_count;
 }
 
 // Return zero field outside the declared domain. Inside, sample with trilinear
@@ -351,6 +444,13 @@ void main() {
         float gamma_new = sqrt(1.0 + dot(vel, vel) * INV_C_SQ);
         vec3 v_phys = vel / gamma_new;           // physical velocity [m/s]
         pos = pos + v_phys * dt;
+
+        // Field-grid exit: record the moment the proton leaves the field grid
+        // box. Last-write-wins on re-entries. No atomics: each proton owns its
+        // exit_states[original_id] slot.
+        if (is_in_field(pos_old) && !is_in_field(pos)) {
+            write_exit(p.original_id, pos_old, pos, vel, step_count);
+        }
 
         // Density: opaque absorber or CSDA energy loss.
         float rho = sample_density(pos);

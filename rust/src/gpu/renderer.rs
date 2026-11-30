@@ -44,6 +44,22 @@ pub struct TrackedOutput {
     pub energy:   f32,
 }
 
+/// Per-proton field-grid-exit record. Must match `ExitState` in
+/// `shaders/boris.comp` byte-for-byte (std430, 32 B).
+///
+/// Produced only when `SimParams.tracked_mode == 1`. Indexed by
+/// `Particle.original_id`. `face` is 0 (NONE) when the proton never left
+/// the field grid (never entered, or terminated inside). Interpolated
+/// crossing position; `velocity` is the end-of-step u = γv.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct ExitState {
+    pub position:   [f32; 3],
+    pub face:       u32,
+    pub velocity:   [f32; 3],
+    pub step_count: u32,
+}
+
 /// Detector geometry needed by `apply_detector_response`.
 ///
 /// Axis convention (matches GPU texture / buffer layout):
@@ -387,7 +403,8 @@ pub struct Renderer {
     detector_buffer: Option<GpuBuffer>,
     /// Tracked-output buffer for per-proton status records (binding 7).
     /// Allocated lazily only when `sim_params.tracked_mode == 1`.
-    tracked_buffer:  Option<GpuBuffer>,
+    tracked_buffer:    Option<GpuBuffer>,
+    exit_plane_buffer: Option<GpuBuffer>,
 
     // Simulation state
     pub sim_params: SimParams,
@@ -534,6 +551,7 @@ impl Renderer {
             stopping_buffer: None,
             detector_buffer: None,
             tracked_buffer: None,
+            exit_plane_buffer: None,
             sim_params,
             particle_count: 0,
             is_running: false,
@@ -634,6 +652,7 @@ impl Renderer {
             stopping_buffer: None,
             detector_buffer: None,
             tracked_buffer: None,
+            exit_plane_buffer: None,
             sim_params,
             particle_count: 0,
             is_running: false,
@@ -1150,6 +1169,10 @@ impl Renderer {
             let mut old = old;
             old.cleanup(device, &self.allocator);
         }
+        if let Some(old) = self.exit_plane_buffer.take() {
+            let mut old = old;
+            old.cleanup(device, &self.allocator);
+        }
         if self.sim_params.tracked_mode == 1 {
             let tracked_bytes = (particles.count as usize
                 * std::mem::size_of::<TrackedOutput>()) as vk::DeviceSize;
@@ -1167,6 +1190,24 @@ impl Renderer {
             self.tracked_buffer = Some(tracked_buffer);
             log::info!("Allocated tracked-output buffer: {} slots × {} B",
                        particles.count, std::mem::size_of::<TrackedOutput>());
+
+            // Exit-plane buffer: one ExitState per particle. Zero-initialised
+            // → any unvisited slot reports face=FACE_NONE (0).
+            let exit_bytes = (particles.count as usize
+                * std::mem::size_of::<ExitState>()) as vk::DeviceSize;
+            let exit_plane_buffer = GpuBuffer::new(
+                device,
+                &self.allocator,
+                exit_bytes.max(16),
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+                MemoryLocation::CpuToGpu,
+                "exit_plane_output",
+            )?;
+            let zeros = vec![0u8; exit_bytes as usize];
+            exit_plane_buffer.write(&zeros)?;
+            self.exit_plane_buffer = Some(exit_plane_buffer);
+            log::info!("Allocated exit-plane buffer:    {} slots × {} B",
+                       particles.count, std::mem::size_of::<ExitState>());
         }
 
         log::info!("Uploaded {} particles", particles.count);
@@ -1186,6 +1227,11 @@ impl Renderer {
         self.tracked_buffer.is_some() && self.sim_params.tracked_mode == 1
     }
 
+    /// `true` iff exit-plane buffer has been allocated for this run.
+    pub fn has_exit_plane_output(&self) -> bool {
+        self.exit_plane_buffer.is_some() && self.sim_params.tracked_mode == 1
+    }
+
     pub fn update_descriptors(&mut self) -> Result<()> {
         let pipeline = self.compute_pipeline.as_ref().context("No compute pipeline")?;
         let particles = self.particle_buffer.as_ref().context("No particle buffer")?;
@@ -1195,11 +1241,15 @@ impl Renderer {
         let stopping = self.stopping_buffer.as_ref().context("No stopping power buffer")?;
         let detector = self.detector_buffer.as_ref().context("No detector buffer")?;
 
-        // Binding 7 (tracked output): in tracked mode, bind the real tracked
-        // buffer; otherwise fall back to the detector buffer. The shader gates
-        // writes on `SimParams.tracked_mode` so the placeholder is never
-        // touched in non-tracked runs.
+        // Bindings 7 (tracked output) and 8 (exit-plane state): in tracked
+        // mode, bind the real buffers; otherwise fall back to the detector
+        // buffer. The shader gates writes on `SimParams.tracked_mode` so the
+        // placeholders are never touched in non-tracked runs.
         let (tracked_buf, tracked_sz) = match &self.tracked_buffer {
+            Some(b) => (b.buffer, b.size),
+            None    => (detector.buffer, detector.size),
+        };
+        let (exit_plane_buf, exit_plane_sz) = match &self.exit_plane_buffer {
             Some(b) => (b.buffer, b.size),
             None    => (detector.buffer, detector.size),
         };
@@ -1221,6 +1271,8 @@ impl Renderer {
             stopping.size,
             tracked_buf,
             tracked_sz,
+            exit_plane_buf,
+            exit_plane_sz,
         );
 
         Ok(())
@@ -2063,6 +2115,72 @@ impl Renderer {
         Ok(())
     }
 
+    /// Read back the exit-plane SSBO (binding 8). One record per input
+    /// particle, dense, ordered by `original_id`. Returns `Ok(None)` when the
+    /// run was not in tracked mode (no buffer allocated).
+    pub fn read_exit_plane_state(&self) -> Result<Option<Vec<ExitState>>> {
+        let buf = match &self.exit_plane_buffer {
+            Some(b) => b,
+            None    => return Ok(None),
+        };
+        let n = self.sim_params.n_particles as usize;
+        if n == 0 { return Ok(Some(Vec::new())); }
+
+        let mut out = vec![
+            ExitState { position: [0.0; 3], face: 0, velocity: [0.0; 3], step_count: 0 };
+            n
+        ];
+        let allocation = buf.allocation.as_ref().context("Exit-plane buffer not allocated")?;
+        let ptr = allocation.mapped_ptr().context("Exit-plane buffer not mapped")?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                ptr.as_ptr() as *const ExitState,
+                out.as_mut_ptr(),
+                n,
+            );
+        }
+        Ok(Some(out))
+    }
+
+    /// Write `exit_plane.bin` into `path`.
+    ///
+    /// Binary format (little-endian):
+    ///   Header (24 bytes):
+    ///     magic:        [u8; 8] = b"PRADXPLN"
+    ///     version:      u32     = 1
+    ///     n_particles:  u32
+    ///     reserved:     [u8; 8] = zeros
+    ///   Records (32 bytes each, in original_id order, no gaps):
+    ///     position_m:   [f32; 3]
+    ///     face:         u32    (0 NONE, 1 X-, 2 X+, 3 Y-, 4 Y+, 5 Z-, 6 Z+)
+    ///     velocity:     [f32; 3]
+    ///     step_count:   u32
+    pub fn write_exit_plane_bin(&self, path: &std::path::Path) -> Result<()> {
+        let exits = self.read_exit_plane_state()?
+            .context("write_exit_plane_bin called but exit-plane buffer not allocated")?;
+        let n = exits.len() as u32;
+
+        let mut buf = Vec::with_capacity(24 + exits.len() * 32);
+        buf.extend_from_slice(b"PRADXPLN");
+        buf.extend_from_slice(&1u32.to_le_bytes());  // version
+        buf.extend_from_slice(&n.to_le_bytes());
+        buf.extend_from_slice(&[0u8; 8]);             // reserved
+
+        for rec in &exits {
+            buf.extend_from_slice(&rec.position[0].to_le_bytes());
+            buf.extend_from_slice(&rec.position[1].to_le_bytes());
+            buf.extend_from_slice(&rec.position[2].to_le_bytes());
+            buf.extend_from_slice(&rec.face.to_le_bytes());
+            buf.extend_from_slice(&rec.velocity[0].to_le_bytes());
+            buf.extend_from_slice(&rec.velocity[1].to_le_bytes());
+            buf.extend_from_slice(&rec.velocity[2].to_le_bytes());
+            buf.extend_from_slice(&rec.step_count.to_le_bytes());
+        }
+
+        std::fs::write(path, &buf).context("Failed to write exit_plane.bin")?;
+        Ok(())
+    }
+
     pub fn read_detector_hits(&self) -> Result<Vec<DetectorHit>> {
         let detector = self.detector_buffer.as_ref().context("No detector buffer")?;
 
@@ -2586,6 +2704,9 @@ impl Renderer {
             buf.cleanup(device, &self.allocator);
         }
         if let Some(mut buf) = self.tracked_buffer.take() {
+            buf.cleanup(device, &self.allocator);
+        }
+        if let Some(mut buf) = self.exit_plane_buffer.take() {
             buf.cleanup(device, &self.allocator);
         }
         if let Some(mut pipe) = self.compute_pipeline.take() {

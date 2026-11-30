@@ -1155,6 +1155,13 @@ fn finalize_run_dir_export(
                     Err(e) => log::error!("Failed to write tracked.bin: {}", e),
                 }
             }
+            if renderer.has_exit_plane_output() {
+                let path = run_dir.root().join("exit_plane.bin");
+                match renderer.write_exit_plane_bin(&path) {
+                    Ok(()) => log::info!("Wrote exit-plane state  → {:?}", path),
+                    Err(e) => log::error!("Failed to write exit_plane.bin: {}", e),
+                }
+            }
 
             true
         }

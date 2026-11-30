@@ -51,9 +51,19 @@ STATUS_REFLECTED         = 4
 STATUS_MAX_STEPS         = 5
 STATUS_STOPPED_BY_OPAQUE = 6
 
+# Field-grid exit face enum — mirror of the GLSL / Rust shared values.
+FACE_NONE    = 0
+FACE_X_MINUS = 1
+FACE_X_PLUS  = 2
+FACE_Y_MINUS = 3
+FACE_Y_PLUS  = 4
+FACE_Z_MINUS = 5
+FACE_Z_PLUS  = 6
+
 
 _PART_MAGIC = b"PRADPART"
 _TRCK_MAGIC = b"PRADTRCK"
+_XPLN_MAGIC = b"PRADXPLN"
 _HEADER_BYTES = 24
 _INPUT_RECORD_BYTES  = 28   # 3*4 + 3*4 + 4
 _OUTPUT_RECORD_BYTES = 32   # 3*4 + 4 + 3*4 + 4
@@ -187,4 +197,53 @@ def read_tracked_bin(path: Union[str, Path]) -> dict:
         "position":    position,
         "velocity":    velocity,
         "energy_MeV":  energy_MeV,
+    }
+
+
+def read_exit_plane_bin(path: Union[str, Path]) -> dict:
+    """Read `exit_plane.bin` and return a dict of numpy arrays.
+
+    Keys:
+        id          : int64 (N,)    original_id (== row index)
+        face        : uint32 (N,)   FACE_* enum
+        position    : float32 (N, 3)  interpolated field-grid exit [m]
+        velocity    : float32 (N, 3)  u = γv at the crossing [m/s]
+        step_count  : uint32 (N,)   integrator step at the crossing
+
+    face == FACE_NONE for protons that never left the field grid (never
+    entered, or terminated inside).
+    """
+    raw = Path(path).read_bytes()
+    if len(raw) < _HEADER_BYTES:
+        raise ValueError(f"exit_plane.bin too short ({len(raw)} bytes)")
+
+    magic, version, n, _reserved = struct.unpack("<8sII8s", raw[:_HEADER_BYTES])
+    if magic != _XPLN_MAGIC:
+        raise ValueError(f"exit_plane.bin bad magic: {magic!r}, expected {_XPLN_MAGIC!r}")
+    if version != 1:
+        raise ValueError(f"exit_plane.bin unsupported version: {version}")
+
+    expected = _HEADER_BYTES + n * _OUTPUT_RECORD_BYTES
+    if len(raw) != expected:
+        raise ValueError(
+            f"exit_plane.bin size mismatch: header says n={n} ({expected} bytes), "
+            f"got {len(raw)} bytes"
+        )
+
+    # Each record (32 B): 3 f32 pos | 1 u32 face | 3 f32 vel | 1 u32 step_count
+    body = raw[_HEADER_BYTES:]
+    arr_u32 = np.frombuffer(body, dtype="<u4").reshape(n, 8)
+    arr_f32 = np.frombuffer(body, dtype="<f4").reshape(n, 8)
+
+    position   = arr_f32[:, 0:3].copy()
+    face       = arr_u32[:, 3].copy()
+    velocity   = arr_f32[:, 4:7].copy()
+    step_count = arr_u32[:, 7].copy()
+
+    return {
+        "id":         np.arange(n, dtype=np.int64),
+        "face":       face,
+        "position":   position,
+        "velocity":   velocity,
+        "step_count": step_count,
     }

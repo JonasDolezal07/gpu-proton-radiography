@@ -32,7 +32,15 @@ from ._particles import (
     STATUS_REFLECTED,
     STATUS_MAX_STEPS,
     STATUS_STOPPED_BY_OPAQUE,
+    FACE_NONE,
+    FACE_X_MINUS,
+    FACE_X_PLUS,
+    FACE_Y_MINUS,
+    FACE_Y_PLUS,
+    FACE_Z_MINUS,
+    FACE_Z_PLUS,
     read_tracked_bin,
+    read_exit_plane_bin,
     write_particles_bin,
     round_to_f32,
 )
@@ -41,10 +49,13 @@ Field = GridField  # convenient alias
 
 __all__ = [
     "run", "Field", "GridField", "RunResult",
-    "read_tracked_bin", "write_particles_bin", "round_to_f32",
+    "read_tracked_bin", "read_exit_plane_bin",
+    "write_particles_bin", "round_to_f32",
     "STATUS_ACTIVE", "STATUS_HIT_DETECTOR", "STATUS_MISSED_DETECTOR",
     "STATUS_EXITED_SIDEWAYS", "STATUS_REFLECTED", "STATUS_MAX_STEPS",
     "STATUS_STOPPED_BY_OPAQUE",
+    "FACE_NONE", "FACE_X_MINUS", "FACE_X_PLUS",
+    "FACE_Y_MINUS", "FACE_Y_PLUS", "FACE_Z_MINUS", "FACE_Z_PLUS",
 ]
 __version__ = "0.3.1"
 
