@@ -60,9 +60,8 @@ class RunResult:
         tracked-particles mode.
 
         Returns a :class:`pandas.DataFrame` with columns
-        ``id, status, pos_x, pos_y, pos_z, vel_x, vel_y, vel_z, energy_MeV``
-        when pandas is available, otherwise a dict of numpy arrays with the
-        same keys.
+        ``id, status, pos_x, pos_y, pos_z, vel_x, vel_y, vel_z, energy_MeV``.
+        Requires pandas.
 
         See :func:`prad.read_tracked_bin` for the underlying parser and the
         ``prad.STATUS_*`` constants for the status enum.
@@ -71,23 +70,8 @@ class RunResult:
         if not path.is_file():
             return None
         from ._particles import read_tracked_bin
+        import pandas as pd
         data = read_tracked_bin(path)
-        try:
-            import pandas as pd
-        except ImportError:
-            # Fall back to a flat dict of arrays (same column names).
-            pos = data["position"]; vel = data["velocity"]
-            return {
-                "id":          data["id"],
-                "status":      data["status"],
-                "pos_x":       pos[:, 0],
-                "pos_y":       pos[:, 1],
-                "pos_z":       pos[:, 2],
-                "vel_x":       vel[:, 0],
-                "vel_y":       vel[:, 1],
-                "vel_z":       vel[:, 2],
-                "energy_MeV":  data["energy_MeV"],
-            }
         pos = data["position"]; vel = data["velocity"]
         return pd.DataFrame({
             "id":          data["id"],
@@ -107,9 +91,8 @@ class RunResult:
         tracked-particles mode.
 
         Returns a :class:`pandas.DataFrame` with columns
-        ``id, face, pos_x, pos_y, pos_z, vel_x, vel_y, vel_z, step_count``
-        when pandas is available, otherwise a dict of numpy arrays with the
-        same keys.
+        ``id, face, pos_x, pos_y, pos_z, vel_x, vel_y, vel_z, step_count``.
+        Requires pandas.
 
         ``face`` is a ``prad.FACE_*`` enum value — ``FACE_NONE`` means the
         proton never left the field grid (never entered, or terminated inside).
@@ -118,9 +101,10 @@ class RunResult:
         if not path.is_file():
             return None
         from ._particles import read_exit_plane_bin
+        import pandas as pd
         data = read_exit_plane_bin(path)
         pos = data["position"]; vel = data["velocity"]
-        cols = {
+        return pd.DataFrame({
             "id":         data["id"],
             "face":       data["face"],
             "pos_x":      pos[:, 0],
@@ -130,12 +114,7 @@ class RunResult:
             "vel_y":      vel[:, 1],
             "vel_z":      vel[:, 2],
             "step_count": data["step_count"],
-        }
-        try:
-            import pandas as pd
-        except ImportError:
-            return cols
-        return pd.DataFrame(cols)
+        })
 
     @property
     def image(self):
