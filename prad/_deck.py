@@ -33,6 +33,7 @@ def build_deck(
     temperature_MeV: Optional[float] = None,
     cutoff_MeV: Optional[float] = None,
     particles_path: Optional[str] = None,
+    seed: Optional[int] = None,
 ) -> str:
     """Return a TOML deck string ready to write to disk."""
 
@@ -50,6 +51,10 @@ def build_deck(
     elif energy_spread_percent > 0.0:
         _energy_lines += f"energy_spread_percent = {energy_spread_percent}\n"
 
+    # Source-sampling RNG seed. When None, the Rust side uses `from_entropy()`
+    # and position/direction/energy sampling is non-reproducible run-to-run.
+    _seed_line = f"seed = {int(seed)}\n" if seed is not None else ""
+
     source_section = f"""[source]
 type = "{source}"
 direction = {_vec(beam_direction)}
@@ -58,7 +63,7 @@ source_distance_mm = {source_distance_mm}
 angular_spread_deg = {angular_spread_deg}
 energy_MeV = {energy_MeV}
 n_particles = {n_particles}
-{_energy_lines}"""
+{_seed_line}{_energy_lines}"""
 
     deck = f"""[field]
 path = "{field_path}"

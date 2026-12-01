@@ -85,6 +85,7 @@ def run(
     binary: Optional[str] = None,
     timeout: int = 600,
     particles: Optional[Mapping] = None,
+    seed: Optional[int] = None,
 ) -> RunResult:
     """
     Run a proton radiography simulation and return parsed results.
@@ -144,6 +145,11 @@ def run(
         ``[source]`` sampling (``n_particles`` is ignored), and per-proton
         status is written to ``<run_dir>/tracked.bin``. Read it back via
         ``result.tracked_particles`` or :func:`prad.read_tracked_bin`.
+    seed
+        Optional integer seed for the source-sampling RNG (position, direction,
+        energy). When ``None`` (default) the Rust side seeds from OS entropy
+        and raw_counts is non-reproducible run-to-run. Ignored in
+        tracked-particles mode (ICs are explicit).
 
     Returns
     -------
@@ -198,6 +204,7 @@ def run(
             temperature_MeV=temperature_MeV,
             cutoff_MeV=cutoff_MeV,
             particles_path=particles_path_str,
+            seed=seed,
         )
         deck_path = tmp / "deck.toml"
         deck_path.write_text(deck_toml)
